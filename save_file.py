@@ -5,6 +5,7 @@ import shutil
 import traceback
 import pandas as pd
 from datetime import datetime
+from pathlib import Path
 from config import MODEL_PATH
 logging.getLogger().setLevel(logging.INFO)
 
@@ -55,6 +56,20 @@ _METRIC_RULES = [
 
 _ANSI_ESCAPE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 _METRIC_ROW = re.compile(r'^\s*[|\u2502]\s*([^|\u2502]+?)\s*[|\u2502](.*)')
+_RESULT_LOCATION = re.compile(r"Performance Result files located in\s+(.+?)\s*$")
+
+
+def _resolve_log_dir(current_exp_dir, result_location):
+    """Resolve the experiment directory when ais_bench reports it relative to another root."""
+    if current_exp_dir and os.path.isabs(current_exp_dir):
+        return current_exp_dir
+
+    if result_location:
+        result_path = Path(result_location.rstrip(". "))
+        if result_path.parent.name == "performances":
+            return str(result_path.parent.parent)
+
+    return current_exp_dir
 
 
 def _get_metric_row(line):
@@ -97,6 +112,7 @@ def _get_field_name(keyword):
 
 def get_data(aisbench_log, req_rate, npu_num, repeat_rate):
     log_dir = ""
+    result_location = ""
     metrics = dict(DEFAULT_METRICS)
     try:
         with open(aisbench_log, 'r') as f_streaming:
@@ -106,6 +122,9 @@ def get_data(aisbench_log, req_rate, npu_num, repeat_rate):
                     matches = re.search(r"Current exp folder:\s*(.+)$", line)
                     if matches:
                         log_dir = matches.group(1).strip()
+                result_match = _RESULT_LOCATION.search(_ANSI_ESCAPE.sub('', line))
+                if result_match:
+                    result_location = result_match.group(1).strip()
                 row_name, row_values = _get_metric_row(line)
                 if row_name == "Max Concurrency":
                     matches = re.findall(r"[\w']+", row_values)
@@ -138,7 +157,7 @@ def get_data(aisbench_log, req_rate, npu_num, repeat_rate):
     except Exception as e:
         logging.warning(traceback.format_exc())
     logging.info(metrics)
-    return metrics, log_dir
+    return metrics, _resolve_log_dir(log_dir, result_location)
 
 
 def save_log(aisbench_log, log_dir):

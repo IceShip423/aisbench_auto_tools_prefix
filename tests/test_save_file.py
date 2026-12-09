@@ -122,6 +122,22 @@ INFO Output Token Throughput is 999.0
             with self.subTest(field=field):
                 self.assertEqual(metrics[field], value)
 
+    def test_absolute_result_location_resolves_relative_experiment_folder(self):
+        relative_table = TABLE.replace(
+            "/workspace/example-output",
+            "aisbench_209/outputs/20261209_071258",
+        )
+        result_line = (
+            "[ais_bench] Performance Result files located in "
+            "/home/c00931237/aisbench_209/outputs/20261209_071258/"
+            "performances/vllm-api-stream-chat.\n"
+        )
+        _, directory = self.parse(relative_table + result_line)
+        self.assertEqual(
+            directory,
+            "/home/c00931237/aisbench_209/outputs/20261209_071258",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
