@@ -227,6 +227,22 @@ def cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tok
     pod_sections, skipped_pods = [], []
 
     for pod, engines in sorted(query_tokens.items()):
+        if 'sglang-tp0' in engines or 'sglang-tp0' in query_tokens_new.get(pod, {}):
+            key = 'sglang-tp0'
+            snapshots = (engines, query_tokens_new.get(pod, {}),
+                         hit_tokens.get(pod, {}), hit_tokens_new.get(pod, {}))
+            if not all(key in snapshot for snapshot in snapshots):
+                logging.warning(f"{pod}: incomplete SGLang Prefill snapshots")
+                continue
+            queries = snapshots[1][key] - snapshots[0][key]
+            hits = snapshots[3][key] - snapshots[2][key]
+            if not 0 <= hits <= queries:
+                logging.warning(f"{pod}: invalid SGLang Prefill counter deltas")
+            elif queries:
+                logging.info(f"{pod}: SGLang prefix cache hit rate: {hits / queries:.2%} ({hits}/{queries})")
+            else:
+                logging.info(f"{pod}: no SGLang Prefill tokens in this window")
+            continue
         # 八类指标必须全部存在，且 engine_id 完全一致；
         # 否则无法可靠计算"测试后累计值 - 测试前累计值"，跳过该 POD
         metrics = [query_tokens.get(pod), query_tokens_external.get(pod), hit_tokens.get(pod),
@@ -272,6 +288,8 @@ def cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tok
         total_external_queries += pod_external_queries
         total_external_hits += pod_external_hits
 
+    if not pod_sections and not skipped_pods:
+        return
     if not pod_sections:
         logging.warning(f"No valid prefix cache metrics found. Skipped PODs: {', '.join(skipped_pods)}")
         return

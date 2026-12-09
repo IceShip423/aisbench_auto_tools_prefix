@@ -87,6 +87,37 @@ def _parse_cache_snapshot(text, model_name):
     return counters
 
 
+
+def _parse_sglang_snapshot(text, model_name):
+    """Use TP0/PP0 to count one copy of the Prefill scheduler counters."""
+    counter = 'sglang:prefill_effective_tokens_total'
+    modes = {'input', 'device_hit', 'host_hit', 'storage_hit'}
+    values = {}
+    for line in text.splitlines():
+        match = _SAMPLE.fullmatch(line.strip())
+        if not match or match[1] != counter:
+            continue
+        labels = _parse_labels(match[2])
+        if (labels.get('model_name') != model_name
+                or labels.get('tp_rank', '0') != '0'
+                or labels.get('pp_rank', '0') != '0'):
+            continue
+        mode = labels.get('mode')
+        if mode not in modes:
+            continue
+        if mode in values:
+            raise ValueError(f'duplicate SGLang Prefill counter: {mode}')
+        number = Decimal(match[3])
+        if (not number.is_finite() or number < 0 or number > _MAX_COUNTER
+                or number != number.to_integral_value()):
+            raise ValueError('invalid SGLang Prefill counter')
+        values[mode] = int(number)
+    if values.keys() != modes:
+        raise ValueError('incomplete SGLang Prefill counters for the configured model')
+    return ({'sglang-tp0': sum(values.values())}, {}, {
+        'sglang-tp0': sum(values[mode] for mode in modes - {'input'})
+    }, {})
+
 def get_prefix_cache_snapshot(ip_address, port, model_name=None):
     """一次请求读取 normal/external 的 queries 和 hits 四类计数。
 
@@ -97,7 +128,11 @@ def get_prefix_cache_snapshot(ip_address, port, model_name=None):
     try:
         if model_name is not None and (not isinstance(model_name, str) or not model_name):
             raise ValueError('model_name must be a nonempty string')
-        counters = _parse_cache_snapshot(_fetch_metrics(ip_address, port), model_name)
+        text = _fetch_metrics(ip_address, port)
+        if model_name and any(line.startswith('sglang:prefill_effective_tokens_total{')
+                              for line in text.splitlines()):
+            return _parse_sglang_snapshot(text, model_name)
+        counters = _parse_cache_snapshot(text, model_name)
         logging.info(f'queries: normal={counters[0]}, external={counters[1]}')
         logging.info(f'hits: normal={counters[2]}, external={counters[3]}')
         return counters
