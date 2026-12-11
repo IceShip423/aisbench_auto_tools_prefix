@@ -33,6 +33,8 @@ def parse_arguments():
                         help="SGLang Decode /metrics URL for speculative acceptance statistics")
     parser.add_argument("--pd-first-token-on-prefill", action="store_true",
                         help="Subtract one Prefill-generated token per request from the Decode estimate")
+    parser.add_argument("--prefix-warmup-copies", type=int, default=1,
+                        help="Number of warmup requests for each prefix")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
     parser.add_argument("--seed", type=int, default=1, help="dataset random seed")
     parser.add_argument("--dp", type=int, default=1, help="dp size")
@@ -137,6 +139,24 @@ def generate_test_dataset(src_file, dst_dir, reverse_dataset=False, block_size=1
     # 使用软连接
     symlink_force(src_file, dst_file)
     return dst_file
+
+def make_warmup_dataset(source, copies, output_dir):
+    if copies < 1:
+        raise ValueError("prefix-warmup-copies must be positive")
+    if copies == 1:
+        return source
+    import tempfile
+    with open(source, encoding="utf-8") as f:
+        rows = [line for line in f if line.strip()]
+    if not rows:
+        raise ValueError("prefix warmup dataset is empty")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".jsonl",
+                                     prefix="aisbench-warmup-", dir=output_dir,
+                                     delete=False) as out:
+        for _ in range(copies):
+            out.writelines(rows)
+        return out.name
+
 
 def read_spec_counters(url, model_name):
     from urllib.request import ProxyHandler, build_opener
@@ -544,9 +564,10 @@ if __name__ == '__main__':
             
             logging.info(f"[开始] 前缀数据集测试")
             # 前缀测试: request rate 固定为 0
-            warmup_concurrency = prefix_num if dp == 1 else dp
+            warmup_concurrency = max(prefix_num if dp == 1 else dp, min(args.prefix_warmup_copies, 16))
             modify_aisbench_api(str(warmup_concurrency), "1", request_rate_param="0")
-            dst_file = generate_test_dataset(src_file_prefix, dst_dir)
+            warmup_source = make_warmup_dataset(src_file_prefix, args.prefix_warmup_copies, DATASET_PATH)
+            dst_file = generate_test_dataset(warmup_source, dst_dir)
 
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
