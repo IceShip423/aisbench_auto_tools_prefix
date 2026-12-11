@@ -227,8 +227,8 @@ def cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tok
     pod_sections, skipped_pods = [], []
 
     for pod, engines in sorted(query_tokens.items()):
-        if 'sglang-tp0' in engines or 'sglang-tp0' in query_tokens_new.get(pod, {}):
-            key = 'sglang-tp0'
+        if 'sglang-prefill' in engines or 'sglang-prefill' in query_tokens_new.get(pod, {}):
+            key = 'sglang-prefill'
             snapshots = (engines, query_tokens_new.get(pod, {}),
                          hit_tokens.get(pod, {}), hit_tokens_new.get(pod, {}))
             if not all(key in snapshot for snapshot in snapshots):

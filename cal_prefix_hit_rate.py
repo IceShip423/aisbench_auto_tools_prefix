@@ -89,22 +89,26 @@ def _parse_cache_snapshot(text, model_name):
 
 
 def _parse_sglang_snapshot(text, model_name):
-    """Use TP0/PP0 to count one copy of the Prefill scheduler counters."""
+    """Count one TP replica per attention DP rank on PP0."""
     counter = 'sglang:prefill_effective_tokens_total'
     modes = {'input', 'device_hit', 'host_hit', 'storage_hit'}
-    values = {}
+    rank_values = {}
     for line in text.splitlines():
         match = _SAMPLE.fullmatch(line.strip())
         if not match or match[1] != counter:
             continue
         labels = _parse_labels(match[2])
         if (labels.get('model_name') != model_name
-                or labels.get('tp_rank', '0') != '0'
+                or labels.get('engine_type', 'prefill') != 'prefill'
                 or labels.get('pp_rank', '0') != '0'):
             continue
         mode = labels.get('mode')
         if mode not in modes:
             continue
+        dp_rank = int(labels.get('dp_rank', '0'))
+        tp_rank = int(labels.get('tp_rank', '0'))
+        replicas = rank_values.setdefault(dp_rank, {})
+        values = replicas.setdefault(tp_rank, {})
         if mode in values:
             raise ValueError(f'duplicate SGLang Prefill counter: {mode}')
         number = Decimal(match[3])
@@ -112,11 +116,13 @@ def _parse_sglang_snapshot(text, model_name):
                 or number != number.to_integral_value()):
             raise ValueError('invalid SGLang Prefill counter')
         values[mode] = int(number)
-    if values.keys() != modes:
+    values = [replicas[min(replicas)] for replicas in rank_values.values()]
+    if not values or any(rank.keys() != modes for rank in values):
         raise ValueError('incomplete SGLang Prefill counters for the configured model')
-    return ({'sglang-tp0': sum(values.values())}, {}, {
-        'sglang-tp0': sum(values[mode] for mode in modes - {'input'})
+    return ({'sglang-prefill': sum(sum(rank.values()) for rank in values)}, {}, {
+        'sglang-prefill': sum(rank[mode] for rank in values for mode in modes - {'input'})
     }, {})
+
 
 def get_prefix_cache_snapshot(ip_address, port, model_name=None):
     """一次请求读取 normal/external 的 queries 和 hits 四类计数。
