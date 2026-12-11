@@ -29,6 +29,10 @@ def parse_arguments():
     parser.add_argument("--dataset_type", type=str, default="normal", help="normal or prefix_cache")
     parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
     parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
+    parser.add_argument("--decode-metrics-url", default=None,
+                        help="SGLang Decode /metrics URL for speculative acceptance statistics")
+    parser.add_argument("--pd-first-token-on-prefill", action="store_true",
+                        help="Subtract one Prefill-generated token per request from the Decode estimate")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
     parser.add_argument("--seed", type=int, default=1, help="dataset random seed")
     parser.add_argument("--dp", type=int, default=1, help="dp size")
@@ -134,10 +138,61 @@ def generate_test_dataset(src_file, dst_dir, reverse_dataset=False, block_size=1
     symlink_force(src_file, dst_file)
     return dst_file
 
-def save_result(request_rate, npu_num, repeat_rate):
+def read_spec_counters(url, model_name):
+    from urllib.request import ProxyHandler, build_opener
+
+    with build_opener(ProxyHandler({})).open(url, timeout=10) as response:
+        lines = response.read().decode().splitlines()
+    totals = {"generation_tokens_total": 0.0, "spec_verify_calls_total": 0.0}
+    found = set()
+    for line in lines:
+        match = re.fullmatch(r"sglang:(generation_tokens_total|spec_verify_calls_total)\{([^}]*)\}\s+(\S+)", line)
+        if not match:
+            continue
+        name, raw_labels, value = match.groups()
+        labels = dict(re.findall(r'(\w+)="([^"]*)"', raw_labels))
+        if labels.get("model_name") != model_name or labels.get("engine_type") != "decode":
+            continue
+        totals[name] += float(value)
+        found.add(name)
+    if found != set(totals):
+        raise ValueError("Decode generation or speculative verify counter is missing")
+    return totals
+
+
+def run_benchmark(command, metrics_url, pd_first_token):
+    before = None
+    if metrics_url:
+        try:
+            before = read_spec_counters(metrics_url, MODEL_NAME)
+        except Exception as exc:
+            logging.warning("Decode metrics unavailable before run: %s", exc)
+    subprocess.run(command, shell=True, check=True)
+    result = None
+    if before is not None:
+        try:
+            after = read_spec_counters(metrics_url, MODEL_NAME)
+            tokens = after["generation_tokens_total"] - before["generation_tokens_total"]
+            verifies = after["spec_verify_calls_total"] - before["spec_verify_calls_total"]
+            if pd_first_token:
+                metrics, _ = get_data("aisbench.log", 0, 1, 0)
+                tokens -= metrics["total_req"]
+            if verifies > 0 and tokens >= 0:
+                result = tokens / verifies
+                logging.info("NEXTN accepted tokens per request-verify: %.4f (tokens=%.0f, verifies=%.0f)",
+                             result, tokens, verifies)
+            else:
+                logging.warning("Decode counter deltas invalid: tokens=%s verifies=%s", tokens, verifies)
+        except Exception as exc:
+            logging.warning("Decode metrics unavailable after run: %s", exc)
+    return result
+
+
+def save_result(request_rate, npu_num, repeat_rate, spec_accept_length=None):
     aisbench_log_dir = "aisbench.log"
     filename = "aisbench_result.csv"
     ans, log_dir=get_data(aisbench_log_dir,request_rate,npu_num,repeat_rate)
+    ans["spec_accept_length"] = spec_accept_length
     save_log(aisbench_log_dir, log_dir)
     save_csv(ans, filename)
 
@@ -476,6 +531,7 @@ if __name__ == '__main__':
     ais_bench_cmd = generate_aisbench_command(DEFAULT_PERFORMANCE_TEST)
     logging.info(f"test start, use command: {ais_bench_cmd}")
     
+    spec_accept_length = None
     # 执行命令    
     if dataset_type == "prefix_cache":
         # 前缀数据集测试
@@ -495,7 +551,7 @@ if __name__ == '__main__':
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            spec_accept_length = run_benchmark(ais_bench_cmd, args.decode_metrics_url, args.pd_first_token_on_prefill)
             logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
 
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -503,7 +559,7 @@ if __name__ == '__main__':
                                 query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
             
             # 保存前缀测试结果
-            save_result(0, npu_num, repeat_rate)
+            save_result(0, npu_num, repeat_rate, spec_accept_length)
             logging.info(f"[开始] 全量数据集测试")
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
@@ -513,7 +569,7 @@ if __name__ == '__main__':
                                              reverse_dataset=reverse_dataset,
                                              block_size=reverse_block)
             # 执行测试命令
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            spec_accept_length = run_benchmark(ais_bench_cmd, args.decode_metrics_url, args.pd_first_token_on_prefill)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
             
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -526,7 +582,7 @@ if __name__ == '__main__':
             dst_file = generate_test_dataset(src_file_data, dst_dir,
                                              reverse_dataset=reverse_dataset,
                                              block_size=reverse_block)
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            spec_accept_length = run_benchmark(ais_bench_cmd, args.decode_metrics_url, args.pd_first_token_on_prefill)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     else:
@@ -538,11 +594,11 @@ if __name__ == '__main__':
         if test_times > 1:
             for test_time in range(test_times):
                 logging.info(f"Execution rounds: {test_time + 1}")
-                subprocess.run(ais_bench_cmd, shell=True, check=True)
+                spec_accept_length = run_benchmark(ais_bench_cmd, args.decode_metrics_url, args.pd_first_token_on_prefill)
         else:
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            spec_accept_length = run_benchmark(ais_bench_cmd, args.decode_metrics_url, args.pd_first_token_on_prefill)
         logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     
     # 保存结果
-    save_result(request_rate, npu_num, repeat_rate)
+    save_result(request_rate, npu_num, repeat_rate, spec_accept_length)
